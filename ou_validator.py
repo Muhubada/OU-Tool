@@ -50,6 +50,11 @@ class OUParser:
         """Normalize text for comparison (lowercase, remove extra spaces)."""
         return ' '.join(text.lower().split())
 
+    @staticmethod
+    def strip_special_chars(text: str) -> str:
+        """Remove non-alphanumeric characters to allow loose matching (e.g. ab&c == abc)."""
+        return re.sub(r'[^a-z0-9 ]', '', text).strip()
+
 
 class EmployeeRecord:
     """Represents a single employee record from the CSV."""
@@ -64,9 +69,10 @@ class EmployeeRecord:
         self.distinguished_name = row.get('Distinguished Name', '').strip()
         self.distinguished_ou = row.get('Distinguished OU', '').strip()
         self.organization_unit = row.get('Organization Unit', '').strip()
+        self.raw_row = dict(row)
 
-        # Use whichever OU field is populated
-        self.ou = self.organization_unit or self.distinguished_ou
+        # Prefer distinguished_ou; fall back to organization_unit
+        self.ou = self.distinguished_ou or self.organization_unit
 
         # Parse OU components
         self.ou_components = OUParser.parse_ou(self.ou)
@@ -122,11 +128,20 @@ class OUValidator:
             return issues
 
         client_normalized = OUParser.normalize_text(employee.client)
+        client_clean = OUParser.strip_special_chars(client_normalized)
+        client_words = [w for w in client_clean.split() if len(w) >= 4]
 
         # Check if client name appears in any OU component
         found = False
         for component in employee.ou_components_normalized:
-            if client_normalized in component or component in client_normalized:
+            component_clean = OUParser.strip_special_chars(component)
+            # Substring match (with or without special chars)
+            if (client_normalized in component or component in client_normalized or
+                    client_clean in component_clean or component_clean in client_clean):
+                found = True
+                break
+            # Word-level: any significant word (>=4 chars) from client found in component
+            if any(word in component_clean for word in client_words):
                 found = True
                 break
 
@@ -166,15 +181,9 @@ class OUValidator:
                         issue = {
                             'Issue Type': 'OU Outlier',
                             'Reason': f'OU differs from most common for this group ({most_common_count}/{len(group_employees)} employees)',
-                            'Person ID': employee.person_id,
-                            'Client': employee.client,
-                            'Country': employee.country,
-                            'Campus': employee.campus,
-                            'Work Location': employee.work_location,
-                            'Job Title': employee.job_title,
                             'Actual OU': employee.ou,
                             'Expected OU Pattern': most_common_ou,
-                            'Distinguished Name': employee.distinguished_name
+                            **employee.raw_row,
                         }
                         self.issues.append(issue)
 
@@ -190,15 +199,9 @@ class OUValidator:
                 issue = {
                     'Issue Type': 'Missing Client',
                     'Reason': issue_reason,
-                    'Person ID': employee.person_id,
-                    'Client': employee.client,
-                    'Country': employee.country,
-                    'Campus': employee.campus,
-                    'Work Location': employee.work_location,
-                    'Job Title': employee.job_title,
                     'Actual OU': employee.ou,
                     'Expected OU Pattern': '',
-                    'Distinguished Name': employee.distinguished_name
+                    **employee.raw_row,
                 }
                 self.issues.append(issue)
 
@@ -215,20 +218,10 @@ class OUValidator:
             print("No issues found! All OUs appear to be correct.")
             return
 
-        # Define output columns
-        fieldnames = [
-            'Issue Type',
-            'Reason',
-            'Person ID',
-            'Client',
-            'Country',
-            'Campus',
-            'Work Location',
-            'Job Title',
-            'Actual OU',
-            'Expected OU Pattern',
-            'Distinguished Name'
-        ]
+        # Issue-specific columns first, then all original CSV columns
+        issue_cols = ['Issue Type', 'Reason', 'Actual OU', 'Expected OU Pattern']
+        orig_cols = [k for k in self.issues[0].keys() if k not in issue_cols]
+        fieldnames = issue_cols + orig_cols
 
         with open(output_file, 'w', newline='', encoding='utf-8') as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
